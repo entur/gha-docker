@@ -8,6 +8,12 @@ inputs:
   image_name:
     description: "Image name to resolve. Defaults to the repository name."
     default: "repo_name"
+  head_sha:
+    description: >
+      Full SHA of the PR head commit. When set, only tags created for a PR build of
+      this exact commit are considered (the tag's merge commit must have it as second
+      parent). Leave empty to use the most recent tag for the branch.
+    default: ""
 
 outputs:
   image:
@@ -52,14 +58,33 @@ runs:
         IMAGE_NAME: ${{ inputs.image_name }}
         BRANCH: ${{ steps.sanitize.outputs.ref }}
         PR_NUMBER: ${{ steps.find-pr.outputs.pr_number }}
+        HEAD_SHA: ${{ inputs.head_sha }}
       run: |
         if [ "$IMAGE_NAME" = "repo_name" ]; then
           IMAGE_NAME="${GITHUB_REPOSITORY#*/}"
         fi
 
-        IMAGE_TAG=$(git tag -l "${BRANCH}.*" --sort=-creatordate | head -1)
+        if [ -z "$HEAD_SHA" ]; then
+          IMAGE_TAG=$(git tag -l "${BRANCH}.*" --sort=-creatordate | head -1)
+        else
+          # PR builds run on the synthetic merge commit, and the push workflow tags
+          # that commit. Its second parent (^2) is the PR head that was built.
+          IMAGE_TAG=""
+          while IFS= read -r CANDIDATE; do
+            BUILT_HEAD=$(git rev-parse --verify --quiet "${CANDIDATE}^2" || true)
+            if [ "$BUILT_HEAD" = "$HEAD_SHA" ]; then
+              IMAGE_TAG="$CANDIDATE"
+              break
+            fi
+          done < <(git tag -l "${BRANCH}.*" --sort=-creatordate | head -50)
+        fi
+
         if [ -z "$IMAGE_TAG" ]; then
-          echo "::warning::No git tag matching '${BRANCH}.*' (PR #${PR_NUMBER}) — no image was built for this PR, skipping deploy"
+          if [ -n "$HEAD_SHA" ]; then
+            echo "::warning::No git tag matching '${BRANCH}.*' was built from head commit ${HEAD_SHA} (PR #${PR_NUMBER}) — no image was built for this commit, skipping deploy"
+          else
+            echo "::warning::No git tag matching '${BRANCH}.*' (PR #${PR_NUMBER}) — no image was built for this PR, skipping deploy"
+          fi
           exit 0
         fi
 
